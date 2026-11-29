@@ -11,6 +11,7 @@ import (
 type Settings struct {
 	Autoplay bool `json:"autoplay"`
 	Volume   int  `json:"volume"`
+	Fade     int  `json:"fade,omitempty"`
 }
 
 func Load(path string) (Settings, error) {
@@ -25,6 +26,7 @@ func Load(path string) (Settings, error) {
 	var stored *struct {
 		Autoplay *bool `json:"autoplay"`
 		Volume   *int  `json:"volume"`
+		Fade     int   `json:"fade"`
 	}
 	if err := json.Unmarshal(data, &stored, json.RejectUnknownMembers(true)); err != nil {
 		return defaults, err
@@ -32,7 +34,10 @@ func Load(path string) (Settings, error) {
 	if stored == nil || stored.Autoplay == nil || stored.Volume == nil || *stored.Volume < 0 || *stored.Volume > 100 {
 		return defaults, errors.New("preferences require autoplay and a volume from 0 to 100")
 	}
-	return Settings{Autoplay: *stored.Autoplay, Volume: *stored.Volume}, nil
+	if stored.Fade < 0 || stored.Fade > 10 {
+		return defaults, errors.New("fade must be from 0 to 10 seconds")
+	}
+	return Settings{Autoplay: *stored.Autoplay, Volume: *stored.Volume, Fade: stored.Fade}, nil
 }
 
 func Save(path string, settings Settings) error {

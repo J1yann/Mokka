@@ -23,6 +23,7 @@ import (
 type track struct {
 	media
 	id           string
+	requestID    string
 	cardID       string
 	query        string
 	textChannel  snowflake.ID
@@ -47,6 +48,7 @@ type Player struct {
 	idleTimeout     time.Duration
 	opusBitrate     int
 	wake            chan struct{}
+	transition      *transition // Owned by run.
 	responseMu      sync.Mutex
 	responses       map[snowflake.ID]responseCard
 
@@ -58,6 +60,7 @@ type Player struct {
 	pauseAudio    context.CancelCauseFunc
 	volumeUpdates chan int
 	volume        int
+	fade          int
 	running       bool
 	leaving       bool
 	idleExpired   bool
@@ -79,7 +82,7 @@ func (p *Player) inVoice(user snowflake.ID) bool {
 	return ok && state.ChannelID != nil
 }
 
-func (p *Player) enqueue(user, textChannel snowflake.ID, query string) string {
+func (p *Player) enqueue(user, textChannel snowflake.ID, query string, skipCurrent bool) string {
 	if query == "" {
 		return "Enter a song title or YouTube link."
 	}
@@ -92,10 +95,10 @@ func (p *Player) enqueue(user, textChannel snowflake.ID, query string) string {
 	}
 	channel := *state.ChannelID
 	p.mu.Lock()
-	generation := p.generation
+	generation, currentCard := p.generation, p.current.cardID
 	p.mu.Unlock()
 
-	t := track{id: youtubeID(query), query: query, textChannel: textChannel}
+	t := track{requestID: rand.Text(), id: youtubeID(query), query: query, textChannel: textChannel}
 	if t.id == "" {
 		select {
 		case p.searchSlot <- struct{}{}:
@@ -137,10 +140,15 @@ func (p *Player) enqueue(user, textChannel snowflake.ID, query string) string {
 		go p.run()
 	}
 	title := escapeCardText(label(t.Title))
-	if len(p.queue) == 1 {
-		return "Added **" + title + "** to the queue. It’s next."
+	message := "Added **" + title + "** to the queue. It’s next."
+	if len(p.queue) > 1 {
+		message = fmt.Sprintf("Added **%s** to the queue at position %d.", title, len(p.queue))
 	}
-	return fmt.Sprintf("Added **%s** to the queue at position %d.", title, len(p.queue))
+	// A track can end while the extractor searches. Only skip the track the user heard.
+	if skipCurrent && currentCard != "" && p.current.cardID == currentCard && p.cancel != nil && !p.findingNext {
+		message += "\n" + p.skipLocked()
+	}
+	return message
 }
 
 func (p *Player) wakeWorker() {
@@ -159,6 +167,13 @@ func (p *Player) run() {
 	var picks []track
 	var advanceAutoplay, autoplayAfterSkip bool
 	var lastTrack track
+	var incoming *preparedAudio
+	var clock time.Time
+	defer func() {
+		if incoming != nil {
+			incoming.close()
+		}
+	}()
 	for {
 		p.mu.Lock()
 		playRecommendation := advanceAutoplay && p.canAutoplay(autoplayAfterSkip)
@@ -169,6 +184,10 @@ func (p *Player) run() {
 			default:
 			}
 			p.mu.Unlock()
+			if incoming != nil {
+				incoming.close()
+				incoming = nil
+			}
 			p.waitIdle()
 			continue
 		}
@@ -209,10 +228,25 @@ func (p *Player) run() {
 		if len(recent) > 20 {
 			recent = recent[1:]
 		}
+		var stale *preparedAudio
+		if incoming != nil && !sameRequest(incoming.track, t) {
+			stale, incoming = incoming, nil
+		}
+		tr := &transition{incoming: incoming, picks: slices.Clone(picks), recent: slices.Clone(recent)}
+		tr.picks = slices.DeleteFunc(tr.picks, func(candidate track) bool {
+			return skipAutoplayDuplicate(candidate, tr.recent)
+		})
+		incoming = nil
+		tr.lifetime = watch
+		tr.clock = &clock
+		p.transition = tr
 		channel := p.channel
 		ctx, cancel := context.WithCancelCause(p.ctx)
 		p.current, p.cancel = t, cancel
 		p.mu.Unlock()
+		if stale != nil {
+			stale.close()
+		}
 
 		if playRecommendation {
 			slog.Info("autoplay selected", "guild", p.guild, "video", t.id, "title", t.Title)
@@ -221,6 +255,22 @@ func (p *Player) run() {
 		var sent time.Duration
 		var err error
 		conn, sent, err = p.playQueuedTrack(ctx, conn, channel, t)
+		p.transition = nil
+		if tr.incoming != nil {
+			tr.incoming.close()
+		}
+		if err == nil && ctx.Err() == nil {
+			p.prepareNext(watch, tr)
+			if tr.next != nil && tr.next.audio != nil {
+				incoming = tr.next.audio
+				tr.next = nil
+			}
+		}
+		tr.discardNext()
+		pendingLookup := tr.lookup
+		if tr.lookedUp {
+			picks = tr.picks
+		}
 		if err != nil && ctx.Err() == nil {
 			slog.Warn("playback failed", "video", t.id, "error", err)
 			title := escapeCardText(label(t.Title))
@@ -241,11 +291,20 @@ func (p *Player) run() {
 			picks = slices.DeleteFunc(picks, func(candidate track) bool {
 				return skipAutoplayDuplicate(candidate, recent)
 			})
-			if len(picks) == 0 {
+			if len(picks) == 0 && !tr.lookedUp {
 				lookupCtx, cancelLookup := context.WithCancelCause(p.ctx)
 				p.cancel, p.findingNext = cancelLookup, true
 				p.mu.Unlock()
-				next, lookupErr := p.nextTracks(lookupCtx, t, recent)
+				var next []track
+				var lookupErr error
+				if pendingLookup != nil {
+					select {
+					case next = <-pendingLookup.ready:
+					case <-lookupCtx.Done():
+					}
+				} else {
+					next, lookupErr = p.nextTracks(lookupCtx, t, recent)
+				}
 				if lookupErr != nil && lookupCtx.Err() == nil {
 					slog.Warn("autoplay lookup failed", "video", t.id, "error", lookupErr)
 				}
@@ -254,13 +313,17 @@ func (p *Player) run() {
 				cancelLookup(nil)
 				p.findingNext = false
 				if active && p.autoplay {
-					picks = next
-					noRecommendation = len(next) == 0 && p.canAutoplay(skipped)
+					picks = slices.DeleteFunc(next, func(candidate track) bool {
+						return skipAutoplayDuplicate(candidate, recent)
+					})
+					noRecommendation = len(picks) == 0 && p.canAutoplay(skipped)
 				}
 			}
+			noRecommendation = noRecommendation || (tr.lookedUp && len(picks) == 0)
 			advanceAutoplay = len(picks) > 0 && p.canAutoplay(skipped)
 			autoplayAfterSkip = skipped
 		}
+		tr.discardLookup()
 		if finished && !p.leaving && p.ctx.Err() == nil && p.repeat {
 			p.queue = append([]track{t}, p.queue...)
 		}
@@ -462,18 +525,36 @@ func waitForGateway(ctx context.Context, shard gateway.Gateway) error {
 }
 
 func (p *Player) playTrack(ctx context.Context, conn voice.Conn, channel snowflake.ID, t track, start time.Duration, onResume func()) (voice.Conn, time.Duration, error) {
-	result, err := extract(ctx, p.extractor, p.mediaProxy, "resolve", t.id)
-	if err != nil {
-		return conn, 0, fmt.Errorf("resolve audio: %w", err)
+	tr := p.transition
+	audio := tr.incoming
+	tr.incoming = nil
+	var result media
+	var err error
+	if audio != nil {
+		result = audio.media
+		defer audio.close()
+	} else {
+		result, err = extract(ctx, p.extractor, p.mediaProxy, "resolve", t.id)
+		if err != nil {
+			return conn, 0, fmt.Errorf("resolve audio: %w", err)
+		}
+		args, err := decoderArgs(result.URL, p.mediaProxy, start)
+		if err != nil {
+			return conn, 0, err
+		}
+		source := decodeAudio(ctx, args, 16)
+		audio = &preparedAudio{source: source, cancel: source.cancel}
+		defer audio.close()
 	}
-	if conn == nil {
+	joined := conn == nil
+	if joined {
 		conn = p.client.VoiceManager.CreateConn(p.guild)
 		joinCtx, stop := context.WithTimeout(ctx, 12*time.Second)
 		err = conn.Open(joinCtx, channel, false, true)
 		stop()
 		if err != nil {
 			p.closeVoice(conn)
-			return nil, 0, voiceWriteError{fmt.Errorf("join voice: %w", err)}
+			return nil, audio.offset, voiceWriteError{fmt.Errorf("join voice: %w", err)}
 		}
 	}
 	if result.Title != "" {
@@ -482,11 +563,13 @@ func (p *Player) playTrack(ctx context.Context, conn voice.Conn, channel snowfla
 		p.current = t
 		p.mu.Unlock()
 	}
-	speakCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-	err = conn.SetSpeaking(speakCtx, voice.SpeakingFlagMicrophone)
-	stop()
-	if err != nil {
-		return conn, 0, voiceWriteError{fmt.Errorf("start speaking: %w", err)}
+	if joined {
+		speakCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+		err = conn.SetSpeaking(speakCtx, voice.SpeakingFlagMicrophone)
+		stop()
+		if err != nil {
+			return conn, audio.offset, voiceWriteError{fmt.Errorf("start speaking: %w", err)}
+		}
 	}
 	onStart := onResume
 	if start == 0 {
@@ -500,11 +583,20 @@ func (p *Player) playTrack(ctx context.Context, conn voice.Conn, channel snowfla
 	volume := p.volume
 	p.volumeUpdates = updates
 	p.mu.Unlock()
-	played, err := playAudio(ctx, conn, result.URL, p.mediaProxy, start, result.duration(), p.opusBitrate, volume, updates, onStart)
+	input := &transitionReader{player: p, transition: tr, source: audio.source, lifetime: tr.lifetime,
+		remaining: max(0, result.duration()-start-audio.offset-audio.warmed), prefix: audio.prefix}
+	if audio.prefix != nil {
+		input.remaining = max(0, input.remaining-time.Duration(audio.prefix.Len()/pcmFrameBytes)*opusFrameDuration)
+	}
+	played, err := playAudio(ctx, conn, audio, input, start+audio.offset, result.duration(), p.opusBitrate, volume, updates, onStart)
+	if err != nil || ctx.Err() != nil {
+		tr.discardNext()
+		tr.discardLookup()
+	}
 	p.mu.Lock()
 	p.volumeUpdates = nil
 	p.mu.Unlock()
-	return conn, played, err
+	return conn, audio.offset + played, err
 }
 
 func (p *Player) waitIdle() {
@@ -643,15 +735,20 @@ func (p *Player) controls(command string, user snowflake.ID, cardID string) stri
 		if p.findingNext {
 			return "Finding the next track…"
 		}
-		p.cancel(errTrackSkipped)
-		message := "Skipped " + escapeCardText(label(p.current.Title)) + "."
-		if p.canAutoplay(true) {
-			message += " Finding the next track…"
-		}
-		return message
+		return p.skipLocked()
 	}
 	p.leaveLocked()
 	return "Stopped playback and cleared the queue."
+}
+
+// skipLocked cancels the current track with p.mu held.
+func (p *Player) skipLocked() string {
+	p.cancel(errTrackSkipped)
+	message := "Skipped " + escapeCardText(label(p.current.Title)) + "."
+	if p.canAutoplay(true) {
+		message += " Finding the next track…"
+	}
+	return message
 }
 
 func (p *Player) PlaybackCard(name, cardID string, user snowflake.ID) discord.MessageCreate {
@@ -742,7 +839,7 @@ func New(ctx context.Context, client *bot.Client, guild snowflake.ID, path strin
 		extractor: options.Extractor, mediaProxy: options.MediaProxy,
 		searchSlot: make(chan struct{}, 1), playbackSlots: options.PlaybackSlots,
 		responses: make(map[snowflake.ID]responseCard), preferencesPath: path,
-		autoplay: settings.Autoplay, volume: settings.Volume, idleTimeout: options.IdleTimeout,
+		autoplay: settings.Autoplay, volume: settings.Volume, fade: settings.Fade, idleTimeout: options.IdleTimeout,
 		opusBitrate: options.OpusBitrate, wake: make(chan struct{}, 1)}
 }
 

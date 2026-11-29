@@ -33,9 +33,14 @@ func TestConcurrentPreferenceChanges(t *testing.T) {
 			t.Error(got)
 		}
 	})
+	changes.Go(func() {
+		if got := p.editQueue("fade", "5", 2); got != "Crossfade is 5 seconds." {
+			t.Error(got)
+		}
+	})
 	changes.Wait()
 
-	want := preferences.Settings{Autoplay: true, Volume: 70}
+	want := preferences.Settings{Autoplay: true, Volume: 70, Fade: 5}
 	if got, err := preferences.Load(path); err != nil || got != want {
 		t.Fatalf("reloaded preferences: %+v, %v", got, err)
 	}

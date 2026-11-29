@@ -121,7 +121,7 @@ func run() error {
 			}
 			name, query := parsePrefixCommand(e.Message.Content, prefix)
 			switch name {
-			case "play", "lyrics", "queue", "skip", "stop", "remove", "move", "shuffle", "repeat", "autoplay", "volume", "detail", "info":
+			case "play", "play && skip", "lyrics", "queue", "skip", "stop", "remove", "move", "shuffle", "repeat", "autoplay", "volume", "fade", "detail", "info":
 			default:
 				return
 			}
@@ -156,7 +156,7 @@ func run() error {
 						query = strconv.Itoa(data.Int("position"))
 					case "move":
 						query = strconv.Itoa(data.Int("from")) + " " + strconv.Itoa(data.Int("to"))
-					case "volume":
+					case "volume", "fade":
 						if level, ok := data.OptInt("level"); ok {
 							query = strconv.Itoa(level)
 						}
@@ -279,8 +279,19 @@ func parsePrefixCommand(content, prefix string) (string, string) {
 	switch name {
 	case "p":
 		name = "play"
+	case "q":
+		name = "queue"
+	case "l":
+		name = "lyrics"
+	case "f":
+		name = "fade"
 	case "v":
 		name = "volume"
+	}
+	if name == "play" {
+		if title, ok := strings.CutSuffix(" "+query, " && "+prefix+"skip"); ok {
+			return "play && skip", strings.TrimSpace(title)
+		}
 	}
 	return name, query
 }

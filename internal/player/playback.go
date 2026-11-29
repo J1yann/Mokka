@@ -60,12 +60,15 @@ func (w *daveWriter) Write(frame []byte) (int, error) {
 
 // FFmpeg writes Ogg pages. A lacing value below 255 marks the end of an Opus packet.
 func sendOpus(ctx context.Context, input io.Reader, output io.Writer) error {
+	return sendOpusWithClock(ctx, input, output, new(time.Time))
+}
+
+func sendOpusWithClock(ctx context.Context, input io.Reader, output io.Writer, next *time.Time) error {
 	reader := bufio.NewReader(input)
 	var header [27]byte
 	var segments [255]byte
 	var packet [65536]byte
 	var size, headers int
-	var next time.Time
 	for {
 		if _, err := io.ReadFull(reader, header[:]); err != nil {
 			if err == io.EOF && headers == 2 && size == 0 && !next.IsZero() {
@@ -102,7 +105,7 @@ func sendOpus(ctx context.Context, input io.Reader, output io.Writer) error {
 				headers++
 				continue
 			}
-			if delay := time.Until(next); delay > 0 {
+			if delay := time.Until(*next); delay > 0 {
 				timer := time.NewTimer(delay)
 				select {
 				case <-timer.C:
@@ -120,21 +123,19 @@ func sendOpus(ctx context.Context, input io.Reader, output io.Writer) error {
 			now := time.Now()
 			// Keep the send clock anchored to the frame cadence. Rebase after
 			// a full missed frame so a stall cannot trigger a burst of packets.
-			if next.IsZero() || now.Sub(next) >= opusFrameDuration {
-				next = now
+			if next.IsZero() || now.Sub(*next) >= opusFrameDuration {
+				*next = now
 			}
-			next = next.Add(opusFrameDuration)
+			*next = next.Add(opusFrameDuration)
 		}
 	}
 }
 
-func playAudio(ctx context.Context, conn voice.Conn, stream, proxy string, start, expected time.Duration, bitrate, volume int, updates <-chan int, onStart func()) (time.Duration, error) {
+func decoderArgs(stream, proxy string, start time.Duration) ([]string, error) {
 	u, err := url.Parse(stream)
 	if err != nil || u.Scheme != "https" || !strings.HasSuffix(u.Hostname(), ".googlevideo.com") {
-		return 0, errors.New("unexpected stream URL")
+		return nil, errors.New("unexpected stream URL")
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	args := []string{"-nostdin", "-loglevel", "error", "-xerror", "-threads", "1", "-rw_timeout", "10000000",
 		"-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "2"}
 	protocols := "https,tls,tcp"
@@ -148,49 +149,99 @@ func playAudio(ctx context.Context, conn voice.Conn, stream, proxy string, start
 		args = append(args, "-ss", strconv.FormatFloat(start.Seconds(), 'f', 3, 64))
 	}
 	args = append(args, "-i", stream, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000")
+	return args, nil
+}
+
+type opusEncoder struct {
+	ctx         context.Context
+	cancel      context.CancelFunc
+	cmd         *exec.Cmd
+	pipe        io.ReadCloser
+	dir         string
+	socket      string
+	diagnostics ffmpegDiagnostics
+}
+
+func startEncoder(ctx context.Context, input io.Reader, bitrate, volume int) (*opusEncoder, error) {
 	// A private directory keeps filter commands local to Mokka's user.
 	dir, err := os.MkdirTemp("/tmp", "mokka-volume-")
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	defer os.RemoveAll(dir)
-	socketPath := dir + "/control.sock"
-	args = append(args, "-af", volumeFilter(socketPath, volume))
-	args = append(args,
-		"-c:a", "libopus", "-threads", "1", "-frame_duration", "20", "-b:a", strconv.Itoa(bitrate)+"k",
-		"-page_duration", "20000", "-f", "ogg", "pipe:1")
-	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
-	// FFmpeg errors can include the full signed media URL.
-	var diagnostics ffmpegDiagnostics
-	cmd.Stderr = &diagnostics
-	pipe, err := cmd.StdoutPipe()
+	ctx, cancel := context.WithCancel(ctx)
+	encoder := &opusEncoder{ctx: ctx, cancel: cancel, dir: dir, socket: dir + "/control.sock"}
+	args := []string{"-nostdin", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0",
+		"-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0", "-filter_threads", "1",
+		"-af", volumeFilter(encoder.socket, volume),
+		"-c:a", "libopus", "-threads", "1", "-frame_duration", "20", "-b:a", strconv.Itoa(bitrate) + "k",
+		"-page_duration", "20000", "-f", "ogg", "pipe:1"}
+	encoder.cmd = exec.CommandContext(ctx, "ffmpeg", args...)
+	encoder.cmd.Stdin = input
+	encoder.cmd.Stderr = &encoder.diagnostics
+	encoder.pipe, err = encoder.cmd.StdoutPipe()
+	if err == nil {
+		err = encoder.cmd.Start()
+	}
 	if err != nil {
-		return 0, err
+		cancel()
+		os.RemoveAll(dir)
+		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
-		return 0, err
+	return encoder, nil
+}
+
+func (e *opusEncoder) close() {
+	e.cancel()
+	_ = e.cmd.Wait()
+	_ = os.RemoveAll(e.dir)
+}
+
+func playAudio(ctx context.Context, conn voice.Conn, audio *preparedAudio, input *transitionReader, start, expected time.Duration, bitrate, volume int, updates chan int, onStart func()) (time.Duration, error) {
+	readCtx, stopReading := context.WithCancel(ctx)
+	defer stopReading()
+	input.ctx = readCtx
+	encoder := audio.encoder
+	if encoder == nil {
+		var err error
+		encoder, err = startEncoder(ctx, input, bitrate, volume)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		audio.encoder = nil
+		audio.gate.reader <- input
+		if audio.volume != volume {
+			select {
+			case updates <- volume:
+			default:
+			}
+		}
 	}
+	stop := context.AfterFunc(ctx, encoder.cancel)
+	defer stop()
+	defer os.RemoveAll(encoder.dir)
 	volumeDone := make(chan struct{})
 	go func() {
 		defer close(volumeDone)
-		updatePlaybackVolume(ctx, socketPath, updates)
+		updatePlaybackVolume(encoder.ctx, encoder.socket, updates)
 	}()
 	defer func() {
-		cancel()
+		encoder.cancel()
 		<-volumeDone
 	}()
-	writer := &daveWriter{ctx: ctx, conn: conn, onStart: onStart}
-	err = sendOpus(ctx, pipe, writer)
+	writer := &daveWriter{ctx: encoder.ctx, conn: conn, onStart: onStart}
+	err := sendOpusWithClock(encoder.ctx, encoder.pipe, writer, input.transition.clock)
 	if err != nil {
-		cancel()
+		stopReading()
+		encoder.cancel()
 	}
-	waitErr := cmd.Wait()
+	waitErr := encoder.cmd.Wait()
 	var voiceErr voiceWriteError
 	if errors.As(err, &voiceErr) {
 		return writer.sent, err
 	}
 	if err != nil || waitErr != nil {
-		if category := diagnostics.category(); category != "" {
+		if category := encoder.diagnostics.category(); category != "" {
 			return writer.sent, errors.New(category)
 		}
 		if err != nil {

@@ -17,11 +17,11 @@ const preferenceSaveMessage = "Mokka couldn’t save that setting. Your previous
 func (p *Player) editQueue(name, input string, user snowflake.ID) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.channel == 0 || p.leaving {
+	if (p.channel == 0 && name != "fade") || p.leaving {
 		return "Mokka isn't playing or waiting in voice."
 	}
 	state, ok := p.client.Caches.VoiceState(p.guild, user)
-	if !ok || state.ChannelID == nil || *state.ChannelID != p.channel {
+	if !ok || state.ChannelID == nil || (p.channel != 0 && *state.ChannelID != p.channel) {
 		return joinMokkaVoiceMessage
 	}
 	if name == "volume" {
@@ -31,7 +31,7 @@ func (p *Player) editQueue(name, input string, user snowflake.ID) string {
 				return "Use a volume from 0 to 100."
 			}
 			if p.volume != level {
-				if !p.savePreferenceChange(preferences.Settings{Autoplay: p.autoplay, Volume: level}) {
+				if !p.savePreferenceChange(preferences.Settings{Autoplay: p.autoplay, Volume: level, Fade: p.fade}) {
 					return preferenceSaveMessage
 				}
 				p.volume = level
@@ -48,6 +48,24 @@ func (p *Player) editQueue(name, input string, user snowflake.ID) string {
 			return fmt.Sprintf("Volume set to %d%%.", p.volume)
 		}
 		return fmt.Sprintf("Volume is %d%%.", p.volume)
+	}
+	if name == "fade" {
+		if input != "" {
+			seconds, err := strconv.Atoi(input)
+			if err != nil || seconds < 0 || seconds > 10 {
+				return "Use a fade from 0 to 10 seconds."
+			}
+			if seconds != p.fade {
+				if !p.savePreferenceChange(preferences.Settings{Autoplay: p.autoplay, Volume: p.volume, Fade: seconds}) {
+					return preferenceSaveMessage
+				}
+				p.fade = seconds
+			}
+		}
+		if p.fade == 0 {
+			return "Crossfade is off."
+		}
+		return fmt.Sprintf("Crossfade is %d seconds.", p.fade)
 	}
 	args := strings.Fields(input)
 	switch name {
@@ -75,7 +93,7 @@ func (p *Player) editQueue(name, input string, user snowflake.ID) string {
 		default:
 			return "Use `" + p.prefix + name + " on` or `" + p.prefix + name + " off`."
 		}
-		if name == "autoplay" && next != p.autoplay && !p.savePreferenceChange(preferences.Settings{Autoplay: next, Volume: p.volume}) {
+		if name == "autoplay" && next != p.autoplay && !p.savePreferenceChange(preferences.Settings{Autoplay: next, Volume: p.volume, Fade: p.fade}) {
 			return preferenceSaveMessage
 		}
 		*setting = next
@@ -134,6 +152,7 @@ func (p *Player) playbackDetails() string {
 		"**Autoplay:** " + onOff(p.autoplay),
 		"**Repeat one:** " + onOff(p.repeat),
 		fmt.Sprintf("**Volume:** %d%%", p.volume),
+		fmt.Sprintf("**Crossfade:** %d seconds", p.fade),
 		fmt.Sprintf("**Tracks queued:** %d", len(p.queue)),
 	}
 	if p.current.id != "" {

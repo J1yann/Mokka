@@ -14,25 +14,33 @@ When the last song ends, Mokka shows a Playback finished card in the request cha
 
 ## Commands
 
+The table uses the default `m!` prefix. If you set `MOKKA_PREFIX=.`, use `.play`, `.q`, and `.f`.
+
 | What you want to do | Prefix command | Slash command |
 | --- | --- | --- |
 | Play or queue a song | `m!p <title or link>` or `m!play <title or link>` | `/play` |
-| See what's next | `m!queue` | `/queue` |
-| Read lyrics | `m!lyrics [title and artist]` | `/lyrics` |
+| See what's next | `m!q` or `m!queue` | `/queue` |
+| Read lyrics | `m!l [title and artist]` or `m!lyrics [title and artist]` | `/lyrics` |
 | Skip the current song | `m!skip` | `/skip` |
+| Queue a song, then skip the current one | `m!play <title> && m!skip` | |
 | Stop and clear the queue | `m!stop` | `/stop` |
 | Edit the queue | `m!remove <position>`, `m!move <from> <to>` | `/remove`, `/move` |
 | Shuffle or repeat | `m!shuffle`, `m!repeat [on or off]` | `/shuffle`, `/repeat` |
 | Autoplay when the queue ends | `m!autoplay [on or off]` | `/autoplay` |
 | Show playback details | `m!detail` | `/detail` |
 | Show or set volume (0–100%) | `m!v [level]` or `m!volume [level]` | `/volume [level]` |
+| Fade between songs (0–10 seconds) | `m!f [seconds]` or `m!fade [seconds]` | `/fade [level]` |
 | List commands | | `/help` |
 | About Mokka | `!info` or `m!info` | `/info` |
 
+Try `m!play Residuals && m!skip` or `.play Residuals && .skip` with the dot prefix. Mokka skips only after it successfully queues the request. Tracks already waiting keep their place. If Mokka is idle, it just starts the requested song.
+
 Skip bypasses repeat for the current track. If the queue is empty and autoplay is on, Mokka plays recommendations in batches of up to five. Requested tracks take priority and start a fresh batch when the queue runs out.
 
+Mokka prepares the next queued or autoplay track while the current one plays. Use `m!f 6`, `.f 6` with the dot prefix, or `/fade level:6` to fade both tracks at the same time over six seconds when the next one is ready. Use `0` to turn crossfade off, or omit the number to show the current setting.
+
 For example, `m!v 70` or `/volume level:70` changes the volume during playback.
-Omit the level to show the current setting. Autoplay and volume are saved per server across restarts.
+Omit the level to show the current setting. Autoplay, volume, and crossfade are saved per server across restarts. Crossfade starts off by default.
 
 ## Self-host
 

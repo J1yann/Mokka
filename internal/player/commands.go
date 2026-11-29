@@ -32,6 +32,9 @@ func SlashCommands() []discord.ApplicationCommandCreate {
 		discord.SlashCommandCreate{Name: "volume", Description: "Show or set playback volume", Options: []discord.ApplicationCommandOption{
 			discord.ApplicationCommandOptionInt{Name: "level", Description: "Volume from 0 to 100 percent"},
 		}},
+		discord.SlashCommandCreate{Name: "fade", Description: "Show or set the overlap between songs", Options: []discord.ApplicationCommandOption{
+			discord.ApplicationCommandOptionInt{Name: "level", Description: "Fade in seconds from 0 (off) to 10"},
+		}},
 		discord.SlashCommandCreate{Name: "shuffle", Description: "Shuffle the waiting tracks"},
 		discord.SlashCommandCreate{Name: "repeat", Description: "Set repeat one or toggle it", Options: []discord.ApplicationCommandOption{
 			discord.ApplicationCommandOptionString{Name: "mode", Description: "On or off"},
@@ -56,17 +59,18 @@ func (p *Player) Command(name, query string, user, channel snowflake.ID) (string
 				lines = append(lines, "`/"+slash.Name+"` "+slash.Description)
 			}
 		}
-		lines = append(lines, "", fmt.Sprintf("Use `%[1]sp` for `%[1]splay` and `%[1]sv` for `%[1]svolume`.", p.prefix))
+		lines = append(lines, "", fmt.Sprintf("Shortcuts: `%[1]sp` (play), `%[1]sq` (queue), `%[1]sl` (lyrics), `%[1]sv` (volume), `%[1]sf` (fade).", p.prefix))
+		lines = append(lines, fmt.Sprintf("Queue a song and skip the current one with `%[1]splay <title> && %[1]sskip`.", p.prefix))
 		return strings.Join(lines, "\n"), ""
 	case "detail":
 		return p.playbackDetails(), ""
-	case "play":
-		return p.enqueue(user, channel, query), ""
+	case "play", "play && skip":
+		return p.enqueue(user, channel, query, name == "play && skip"), ""
 	case "lyrics":
 		return p.lookupLyrics(query, "")
 	case "queue", "skip", "stop":
 		return p.controls(name, user, ""), ""
-	case "remove", "move", "shuffle", "repeat", "autoplay", "volume":
+	case "remove", "move", "shuffle", "repeat", "autoplay", "volume", "fade":
 		return p.editQueue(name, query, user), ""
 	default:
 		return "Unknown command.", ""

@@ -35,7 +35,7 @@ func TestCommandRequiresVoice(t *testing.T) {
 		client: &bot.Client{Caches: cache.New(cache.WithCaches(cache.FlagVoiceStates))},
 	}
 	const user snowflake.ID = 2
-	for _, name := range []string{"play", "lyrics", "queue", "skip", "stop", "remove", "move", "shuffle", "repeat", "autoplay", "volume", "detail", "info", "help"} {
+	for _, name := range []string{"play", "lyrics", "queue", "skip", "stop", "remove", "move", "shuffle", "repeat", "autoplay", "volume", "fade", "detail", "info", "help"} {
 		if message, _ := p.Command(name, "", user, 3); message != joinVoiceMessage {
 			t.Errorf("%s outside voice: got %q", name, message)
 		}

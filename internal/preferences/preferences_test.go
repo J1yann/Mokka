@@ -16,6 +16,7 @@ func TestLoadPreferencesValidation(t *testing.T) {
 		`{"autoplay":false,"autoplay":true,"volume":70}`,
 		`{"autoplay":true,"volume":101}`,
 		`{"autoplay":true,"volume":null}`,
+		`{"autoplay":true,"volume":70,"fade":11}`,
 	} {
 		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 			t.Fatal(err)
