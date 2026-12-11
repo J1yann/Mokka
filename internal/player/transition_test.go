@@ -76,8 +76,12 @@ func TestPreparedAudioHandoff(t *testing.T) {
 		"-af", "azmq", "-c:a", "libopus", "-f", "null", "-").Run(); err != nil {
 		t.Skip("FFmpeg with azmq and libopus required")
 	}
-	for _, fade := range []int{0, 1} {
-		t.Run(fmt.Sprintf("fade=%d", fade), func(t *testing.T) {
+	for _, tc := range []struct {
+		fade   int
+		length string
+	}{{0, "1"}, {1, "1"}, {1, "0.6"}} {
+		fade := tc.fade
+		t.Run(fmt.Sprintf("fade=%d/actual=%s", fade, tc.length), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 			defer cancel()
 			nextCtx, cancelNext := context.WithCancel(ctx)
@@ -92,7 +96,7 @@ func TestPreparedAudioHandoff(t *testing.T) {
 			conn := testVoiceConn{udp: udp}
 			outgoing := &preparedAudio{}
 			source := decodeAudio(ctx, []string{"-nostdin", "-loglevel", "error", "-f", "lavfi",
-				"-i", "sine=frequency=440:sample_rate=48000", "-t", "1", "-ac", "2"}, 16)
+				"-i", "sine=frequency=440:sample_rate=48000", "-t", tc.length, "-ac", "2"}, 16)
 			defer source.cancel()
 			first := &transitionReader{lifetime: ctx, player: p, transition: tr, remaining: time.Second, source: source}
 			if _, err := playAudio(ctx, conn, outgoing, first, 0, time.Second, 96, 100, nil, nil); err != nil {

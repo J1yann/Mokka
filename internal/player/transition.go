@@ -269,6 +269,7 @@ func (r *transitionReader) readFrame() error {
 		r.primeNext()
 		return io.EOF
 	}
+	outgoingEnded := false
 	select {
 	case <-r.ctx.Done():
 		return r.ctx.Err()
@@ -277,11 +278,13 @@ func (r *transitionReader) readFrame() error {
 			if r.source.err != nil {
 				return r.source.err
 			}
-			if r.mixed != 0 && r.mixed != r.overlap {
-				return errors.New("audio ended during crossfade")
+			if r.mixed == 0 {
+				r.primeNext()
+				return io.EOF
 			}
-			r.primeNext()
-			return io.EOF
+			// The decoded track can end before its metadata predicts. Finish
+			// fading in the buffered song with silence on the outgoing side.
+			outgoingEnded = true
 		}
 		r.frame = frame
 	}
@@ -309,6 +312,10 @@ func (r *transitionReader) readFrame() error {
 	if r.overlap > 0 && !sameRequest(tr.next.track, r.player.nextCandidate(tr)) {
 		tr.discardNext()
 		r.overlap, r.mixed = 0, 0
+		if outgoingEnded {
+			r.primeNext()
+			return io.EOF
+		}
 	}
 	if r.overlap > 0 {
 		next := tr.next.audio
