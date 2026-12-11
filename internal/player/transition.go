@@ -67,17 +67,18 @@ func decodeAudio(ctx context.Context, args []string, buffer int) *pcmSource {
 }
 
 type preparedAudio struct {
-	ctx     context.Context
-	track   track
-	media   media
-	source  *pcmSource
-	offset  time.Duration
-	cancel  context.CancelFunc
-	encoder *opusEncoder
-	gate    *warmInput
-	volume  int
-	prefix  *bytes.Reader
-	warmed  time.Duration
+	sourceID string
+	ctx      context.Context
+	track    track
+	media    media
+	source   *pcmSource
+	offset   time.Duration
+	cancel   context.CancelFunc
+	encoder  *opusEncoder
+	gate     *warmInput
+	volume   int
+	prefix   *bytes.Reader
+	warmed   time.Duration
 }
 
 func (a *preparedAudio) close() {
@@ -123,6 +124,7 @@ type recommendationLookup struct {
 // A transition belongs to the playback worker. The encoder's input goroutine
 // borrows it until the encoder exits.
 type transition struct {
+	sourceID string
 	lifetime context.Context
 	clock    *time.Time
 	incoming *preparedAudio
@@ -211,7 +213,7 @@ func (p *Player) prepareNext(ctx context.Context, tr *transition) {
 	task := &preparation{track: next, ready: make(chan *preparedAudio, 1), cancel: cancel}
 	tr.next = task
 	go func() {
-		result, err := extract(nextCtx, p.extractor, p.mediaProxy, "resolve", next.id)
+		result, sourceID, err := p.resolveTrackAudio(nextCtx, next, "")
 		if err != nil {
 			return
 		}
@@ -219,7 +221,7 @@ func (p *Player) prepareNext(ctx context.Context, tr *transition) {
 		if err != nil {
 			return
 		}
-		task.ready <- &preparedAudio{ctx: nextCtx, track: next, media: result, source: decodeAudio(nextCtx, args, int(fadeFrames)), cancel: cancel}
+		task.ready <- &preparedAudio{ctx: nextCtx, track: next, sourceID: sourceID, media: result, source: decodeAudio(nextCtx, args, int(fadeFrames)), cancel: cancel}
 	}()
 }
 

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -36,7 +38,7 @@ func (m media) duration() time.Duration {
 }
 
 var videoID = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
-var videoTitleSuffix = regexp.MustCompile(`(?i)\s*[\[(](official(?: music)? video|official audio|music video|lyric video|lyrics|visualizer|audio|video)[\])]\s*$`)
+var videoTitleSuffix = regexp.MustCompile(`(?i)\s*[\[(](official(?: music| lyric)? video|official audio|official lyric visualizer|music video|lyric video|lyrics|visualizer|audio|video)[\])]\s*$`)
 var lyricClient = &http.Client{Timeout: 6 * time.Second}
 
 func lyricTrack(title, uploader string) (string, string) {
@@ -80,10 +82,33 @@ func youtubeID(input string) string {
 	return ""
 }
 
+var errNoPlayableStream = errors.New("YouTube returned no playable stream")
+
+func (p *Player) resolveAudio(ctx context.Context, id string) (media, error) {
+	result, err := extract(ctx, p.extractor, p.mediaProxy, "resolve", id)
+	if errors.Is(err, errNoPlayableStream) && ctx.Err() == nil {
+		slog.Info("retrying YouTube stream resolution with visionOS", "video", id, "error", err)
+		result, err = extract(ctx, p.extractor, p.mediaProxy, "resolve-visionos", id)
+		if err != nil && !errors.Is(err, errNoPlayableStream) {
+			return result, fmt.Errorf("%w; retry failed: %w", errNoPlayableStream, err)
+		}
+	}
+	return result, err
+}
+
 func extract(ctx context.Context, binary, proxy, command, input string) (media, error) {
+	var result media
+	data, err := extractOutput(ctx, binary, proxy, command, input)
+	if err != nil {
+		return result, err
+	}
+	err = json.Unmarshal(data, &result)
+	return result, err
+}
+
+func extractOutput(ctx context.Context, binary, proxy, command, input string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	var result media
 	cmd := exec.CommandContext(ctx, binary, command, input)
 	if proxy != "" {
 		cmd.Env = append(cmd.Environ(), "HTTP_PROXY="+proxy, "HTTPS_PROXY="+proxy,
@@ -91,10 +116,17 @@ func extract(ctx context.Context, binary, proxy, command, input string) (media, 
 	}
 	data, err := cmd.Output()
 	if err != nil {
-		return result, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var exitErr *exec.ExitError
+		if (command == "resolve" || command == "resolve-visionos") && errors.As(err, &exitErr) &&
+			strings.TrimSpace(string(exitErr.Stderr)) == `Error: "No playable stream found"` {
+			return nil, errNoPlayableStream
+		}
+		return nil, err
 	}
-	err = json.Unmarshal(data, &result)
-	return result, err
+	return data, nil
 }
 
 type lyrics struct {

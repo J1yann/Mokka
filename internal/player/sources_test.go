@@ -1,6 +1,12 @@
 package player
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestLyricTrackFromYouTubeTitle(t *testing.T) {
 	title, artist := lyricTrack("juan karlos - Shot Puno (Official Music Video)", "JuanKarlosLabajoVEVO")
@@ -10,5 +16,39 @@ func TestLyricTrackFromYouTubeTitle(t *testing.T) {
 	title, artist = lyricTrack("One More Time (Official Video)", "Daft Punk - Topic")
 	if title != "One More Time" || artist != "Daft Punk" {
 		t.Fatalf("got %q by %q", title, artist)
+	}
+}
+
+func TestResolveAudioRetriesNoStreamOnce(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "extractor")
+	script := `#!/bin/sh
+printf '%s\n' "$1" >> "$0.attempts"
+if [ "$2" = "recover" ] && [ "$1" = "resolve-visionos" ]; then
+    printf '{"url":"https://example.googlevideo.com/audio"}\n'
+    exit 0
+fi
+printf 'Error: "No playable stream found"\n' >&2
+exit 1
+`
+	p := &Player{extractor: binary}
+	for _, id := range []string{"recover", "missing"} {
+		if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binary+".attempts", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		result, err := p.resolveAudio(context.Background(), id)
+		if id == "recover" && (err != nil || result.URL == "") {
+			t.Fatalf("retry did not recover: %v", err)
+		}
+		if id == "missing" && !errors.Is(err, errNoPlayableStream) {
+			t.Fatalf("expected no playable stream, got %v", err)
+		}
+		attempts, err := os.ReadFile(binary + ".attempts")
+		if err != nil || string(attempts) != "resolve\nresolve-visionos\n" {
+			t.Fatalf("expected regular resolution followed by visionOS, got %q: %v", attempts, err)
+		}
 	}
 }

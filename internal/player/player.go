@@ -442,7 +442,7 @@ func (p *Player) playWhileListening(ctx context.Context, conn voice.Conn, channe
 			}
 			continue
 		}
-		if mediaRetried {
+		if mediaRetried || errors.Is(err, errNoPlayableStream) {
 			break
 		}
 		mediaRetried = true
@@ -532,9 +532,10 @@ func (p *Player) playTrack(ctx context.Context, conn voice.Conn, channel snowfla
 	var err error
 	if audio != nil {
 		result = audio.media
+		tr.sourceID = audio.sourceID
 		defer audio.close()
 	} else {
-		result, err = extract(ctx, p.extractor, p.mediaProxy, "resolve", t.id)
+		result, tr.sourceID, err = p.resolveTrackAudio(ctx, t, tr.sourceID)
 		if err != nil {
 			return conn, 0, fmt.Errorf("resolve audio: %w", err)
 		}
@@ -575,7 +576,11 @@ func (p *Player) playTrack(ctx context.Context, conn voice.Conn, channel snowfla
 	if start == 0 {
 		onStart = func() {
 			onResume()
-			go p.notify(t, nowPlayingCard(t))
+			display := t
+			if tr.sourceID != "" {
+				display.id = tr.sourceID
+			}
+			go p.notify(t, nowPlayingCard(display))
 		}
 	}
 	updates := make(chan int, 1)
