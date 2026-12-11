@@ -85,10 +85,10 @@ func youtubeID(input string) string {
 var errNoPlayableStream = errors.New("YouTube returned no playable stream")
 
 func (p *Player) resolveAudio(ctx context.Context, id string) (media, error) {
-	result, err := extract(ctx, p.extractor, p.mediaProxy, "resolve", id)
+	result, err := extract(ctx, p.extractor, p.mediaProxy, "resolve-visionos", id)
 	if errors.Is(err, errNoPlayableStream) && ctx.Err() == nil {
-		slog.Info("retrying YouTube stream resolution with visionOS", "video", id, "error", err)
-		result, err = extract(ctx, p.extractor, p.mediaProxy, "resolve-visionos", id)
+		slog.Info("retrying YouTube stream resolution", "video", id, "error", err)
+		result, err = extract(ctx, p.extractor, p.mediaProxy, "resolve", id)
 		if err != nil && !errors.Is(err, errNoPlayableStream) {
 			return result, fmt.Errorf("%w; retry failed: %w", errNoPlayableStream, err)
 		}

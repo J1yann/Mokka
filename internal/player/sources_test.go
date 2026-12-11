@@ -24,7 +24,7 @@ func TestResolveAudioRetriesNoStreamOnce(t *testing.T) {
 	binary := filepath.Join(dir, "extractor")
 	script := `#!/bin/sh
 printf '%s\n' "$1" >> "$0.attempts"
-if [ "$2" = "recover" ] && [ "$1" = "resolve-visionos" ]; then
+if [ "$2:$1" = "first:resolve-visionos" ] || [ "$2:$1" = "recover:resolve" ]; then
     printf '{"url":"https://example.googlevideo.com/audio"}\n'
     exit 0
 fi
@@ -32,7 +32,7 @@ printf 'Error: "No playable stream found"\n' >&2
 exit 1
 `
 	p := &Player{extractor: binary}
-	for _, id := range []string{"recover", "missing"} {
+	for _, id := range []string{"first", "recover", "missing"} {
 		if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -40,15 +40,19 @@ exit 1
 			t.Fatal(err)
 		}
 		result, err := p.resolveAudio(context.Background(), id)
-		if id == "recover" && (err != nil || result.URL == "") {
-			t.Fatalf("retry did not recover: %v", err)
+		if id != "missing" && (err != nil || result.URL == "") {
+			t.Fatalf("%s did not resolve: %v", id, err)
 		}
 		if id == "missing" && !errors.Is(err, errNoPlayableStream) {
 			t.Fatalf("expected no playable stream, got %v", err)
 		}
 		attempts, err := os.ReadFile(binary + ".attempts")
-		if err != nil || string(attempts) != "resolve\nresolve-visionos\n" {
-			t.Fatalf("expected regular resolution followed by visionOS, got %q: %v", attempts, err)
+		expected := "resolve-visionos\n"
+		if id != "first" {
+			expected += "resolve\n"
+		}
+		if err != nil || string(attempts) != expected {
+			t.Fatalf("expected %q, got %q: %v", expected, attempts, err)
 		}
 	}
 }
